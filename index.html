@@ -408,6 +408,7 @@ td{color:var(--text2);}
 .pc-bulk-keep{background:var(--surface2);color:var(--text2);}
 .pc-search-wrap{position:relative;margin-bottom:8px;}
 .pc-clear-btn{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:transparent;border:none;color:var(--text3);font-size:16px;cursor:pointer;padding:4px 8px;line-height:1;display:none;}
+@media (max-width:900px){.inline-btn{width:44px;height:44px;font-size:24px;border-radius:10px;}.part-qty{font-size:26px;min-width:32px;text-align:center;}.inline-qty{gap:10px;}.sys-chk{font-size:14px;gap:6px;margin-right:12px;}.sys-chk input{width:22px;height:22px;}.search-bar{padding:12px 12px;}.search-bar input{font-size:16px;padding:12px 14px;}.pc-clear-btn{font-size:22px;padding:8px 12px;right:4px;}#search{font-size:16px;padding:12px 14px;min-height:46px;}}
 
 
 .prog-bar{width:100%;height:6px;background:var(--border);border-radius:3px;margin-top:4px;overflow:hidden;}
@@ -28328,8 +28329,9 @@ async function inlineAdj(id, delta) {
   pushUndoStack({ type:'qty', id:id, prevQty:prevQty, newQty:newQty, label:p.name+' '+prevQty+'\u2192'+newQty });
   const el = document.getElementById('iqty-' + id);
   if (el) el.textContent = newQty;
-  // Update badge inline
-  render();
+  // Debounced full re-render (avoids scroll jump on rapid +/- taps)
+  if (window._inlineRenderTimer) clearTimeout(window._inlineRenderTimer);
+  window._inlineRenderTimer = setTimeout(function(){ render(); }, 600);
   if (window.viewMode === 'session' && activeSessionId) {
     await saveSessionItem(id);
   } else {
