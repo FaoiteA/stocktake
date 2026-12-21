@@ -559,6 +559,7 @@ CREATE TRIGGER stock_items_updated_at
       <button class="icon-btn" onclick="openBarcodeLabels()" title="Print barcode labels">🏷️</button>
       <button class="icon-btn" onclick="openReport()" title="Report">📊</button>
       <button class="icon-btn" onclick="openSessions()" title="Stock Takes">📋</button>
+      <button class="icon-btn" onclick="openHistory()" title="Session history">🕒</button>
       <button class="icon-btn" onclick="openImport()" title="Import">↑</button>
       <button class="icon-btn" onclick="exportCSV()" title="Export">↓</button>
       <button class="icon-btn" onclick="openCameraScanner()" title="Scan" id="cam-btn">📷</button>
@@ -25882,6 +25883,17 @@ CREATE TRIGGER stock_items_updated_at
   </div>
 </div>
 
+<!-- HISTORY SHEET -->
+<div class="sheet-overlay" id="history-overlay" onclick="closeHistory()"></div>
+<div class="sheet" id="history-sheet">
+  <div class="sheet-handle"></div>
+  <div class="sheet-title">Snapshot History (Today)</div>
+  <div class="sheet-body" id="history-body"></div>
+  <div class="sheet-footer">
+    <button class="btn btn-secondary" onclick="closeHistory()">Close</button>
+  </div>
+</div>
+
 <!-- COMPARE SHEET -->
 <div class="sheet-overlay" id="compare-overlay" onclick="closeCompare()"></div>
 <div class="sheet" id="compare-sheet">
@@ -28183,6 +28195,87 @@ async function toggleSystemCount(id, checked) {
   toast(checked ? 'Marked as system count' : 'System count removed');
 }
 
+async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersion) {
+  try {
+    var added = 0, removed = 0, countedUp = 0, countedDown = 0;
+    var prevIds = {}, newIds = {};
+    (prevSnap || []).forEach(function(p){ prevIds[p.id] = p; });
+    (newSnap || []).forEach(function(p){ newIds[p.id] = p; });
+    Object.keys(newIds).forEach(function(id){ if (!prevIds[id]) added++; });
+    Object.keys(prevIds).forEach(function(id){ if (!newIds[id]) removed++; });
+    Object.keys(newIds).forEach(function(id){
+      var o = prevIds[id]; if (!o) return;
+      var oc = (o.counted_qty !== null && o.counted_qty !== undefined);
+      var nc = (newIds[id].counted_qty !== null && newIds[id].counted_qty !== undefined);
+      if (!oc && nc) countedUp++;
+      if (oc && !nc) countedDown++;
+    });
+    var parts = [];
+    if (added) parts.push(added + ' added');
+    if (removed) parts.push(removed + ' removed');
+    if (countedUp) parts.push(countedUp + ' counted');
+    if (countedDown) parts.push(countedDown + ' uncounted');
+    var summary = parts.length ? parts.join(', ') : 'edit (no net change)';
+    var countedTotal = (newSnap || []).filter(function(p){ return p.counted_qty !== null && p.counted_qty !== undefined; }).length;
+    await sb.from('snapshot_history').insert({
+      session_id: sessionId,
+      snapshot_version: snapshotVersion,
+      part_count: (newSnap || []).length,
+      counted_count: countedTotal,
+      diff_summary: summary,
+      snapshot: newSnap
+    });
+    var { data: rows } = await sb.from('snapshot_history').select('id').eq('session_id', sessionId).order('created_at', { ascending: false }).range(50, 999);
+    if (rows && rows.length) {
+      await sb.from('snapshot_history').delete().in('id', rows.map(function(r){ return r.id; }));
+    }
+  } catch (e) { console.error('recordSnapshotHistory failed:', e); }
+}
+
+async function openHistory() {
+  if (!(window.viewMode === 'session' && activeSessionId)) { toast('Open a stock take first'); return; }
+  openSheet('history');
+  document.getElementById('history-body').innerHTML = '<div style="padding:20px;text-align:center;color:var(--text3);">Loading…</div>';
+  var startOfDay = new Date(); startOfDay.setHours(0,0,0,0);
+  var { data, error } = await sb.from('snapshot_history').select('id,created_at,snapshot_version,part_count,counted_count,diff_summary').eq('session_id', activeSessionId).gte('created_at', startOfDay.toISOString()).order('created_at', { ascending: false });
+  if (error) { document.getElementById('history-body').innerHTML = '<div style="padding:20px;color:#f87171;">Error: ' + esc(error.message) + '</div>'; return; }
+  if (!data || !data.length) { document.getElementById('history-body').innerHTML = '<div style="padding:20px;text-align:center;color:var(--text3);">No history entries today yet.<br><br>Make an edit and the first entry will appear.</div>'; return; }
+  var html = '<div style="font-size:12px;color:var(--text3);margin-bottom:10px;">Last ' + data.length + ' save(s) today, newest first. Tap Restore to roll back to that point.</div>';
+  data.forEach(function(h) {
+    var t = new Date(h.created_at).toLocaleTimeString('en-IE', { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+    var pct = h.part_count ? Math.round(h.counted_count / h.part_count * 100) : 0;
+    html += '<div style="background:var(--bg2);border-radius:10px;padding:12px;margin-bottom:8px;">';
+    html += '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;"><span style="font-weight:700;font-size:15px;">' + t + '</span><span style="font-size:11px;color:var(--text3);">v' + h.snapshot_version + '</span></div>';
+    html += '<div style="font-size:13px;color:var(--text2);margin-bottom:6px;">' + esc(h.diff_summary || '') + '</div>';
+    html += '<div style="font-size:12px;color:var(--text3);margin-bottom:8px;">' + h.part_count + ' parts · ' + h.counted_count + ' counted (' + pct + '%)</div>';
+    html += '<button class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" onclick="restoreHistory(' + h.id + ')">↩ Restore to this point</button>';
+    html += '</div>';
+  });
+  document.getElementById('history-body').innerHTML = html;
+}
+
+async function restoreHistory(histId) {
+  if (!confirm('Restore snapshot to this history point?\n\nThis OVERWRITES the current snapshot (a new history entry is created so you can revert).')) return;
+  var { data, error } = await sb.from('snapshot_history').select('*').eq('id', histId).single();
+  if (error) { alert('Fetch failed: ' + error.message); return; }
+  var snap = data.snapshot;
+  var s = sessions.find(function(x) { return x.id === activeSessionId; });
+  if (!s) { alert('Session not loaded'); return; }
+  var prevSnap = (s.snapshot || []).map(function(p){ return Object.assign({}, p); });
+  snapshotVersion = (data.snapshot_version || snapshotVersion) + 100;
+  s.snapshot = snap;
+  s.snapshot_version = snapshotVersion;
+  showSync();
+  var { error: wErr } = await sb.from('stock_sessions').update({ snapshot: snap, snapshot_version: snapshotVersion }).eq('id', activeSessionId);
+  hideSync();
+  if (wErr) { alert('Restore write failed: ' + wErr.message); return; }
+  await recordSnapshotHistory(activeSessionId, prevSnap, snap, snapshotVersion);
+  toast('Restored. Refreshing…');
+  setTimeout(function(){ location.reload(); }, 800);
+}
+
+function closeHistory() { closeSheet('history'); }
+
 async function saveSessionSnapshot() {
   if (!(window.viewMode === 'session' && activeSessionId)) return;
   var s = sessions.find(function(x) { return x.id === activeSessionId; });
@@ -28203,6 +28296,7 @@ async function saveSessionSnapshot() {
     return;
   }
   // ─────────────────────────────────────────────────────────────
+  var _prevSnapForHistory = (s.snapshot || []).map(function(p){ return Object.assign({}, p); });
   s.snapshot = items.map(function(p) { return Object.assign({}, p); });
   snapshotVersion++;
   s.snapshot_version = snapshotVersion;
@@ -28213,7 +28307,9 @@ async function saveSessionSnapshot() {
     console.error('saveSessionSnapshot:', error);
     toast('\u26A0 Bulk save NOT saved: ' + error.message + '. Refresh and retry.');
     snapshotVersion--; s.snapshot_version = snapshotVersion;
+    return;
   }
+  recordSnapshotHistory(activeSessionId, _prevSnapForHistory, s.snapshot, snapshotVersion);
 }
 
 async function checkSnapshotVersion() {
