@@ -28203,16 +28203,19 @@ async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersi
     (newSnap || []).forEach(function(p){ newIds[p.id] = p; });
     Object.keys(newIds).forEach(function(id){ if (!prevIds[id]) added++; });
     Object.keys(prevIds).forEach(function(id){ if (!newIds[id]) removed++; });
+    var qtyChanges = 0;
     Object.keys(newIds).forEach(function(id){
       var o = prevIds[id]; if (!o) return;
       var oc = (o.counted_qty !== null && o.counted_qty !== undefined);
       var nc = (newIds[id].counted_qty !== null && newIds[id].counted_qty !== undefined);
       if (!oc && nc) countedUp++;
       if (oc && !nc) countedDown++;
+      if ((Number(o.qty)||0) !== (Number(newIds[id].qty)||0)) qtyChanges++;
     });
     var parts = [];
     if (added) parts.push(added + ' added');
     if (removed) parts.push(removed + ' removed');
+    if (qtyChanges) parts.push(qtyChanges + ' qty change' + (qtyChanges===1?'':'s'));
     if (countedUp) parts.push(countedUp + ' counted');
     if (countedDown) parts.push(countedDown + ' uncounted');
     var summary = parts.length ? parts.join(', ') : 'edit (no net change)';
@@ -28344,6 +28347,10 @@ async function saveSessionItem(itemId) {
     if (s.snapshot[i].id === itemId) { idx = i; break; }
   }
   if (idx < 0) return;
+  // Capture snapshot state before this write (for debounced history)
+  if (!window._historyDebounceBaseline) {
+    window._historyDebounceBaseline = s.snapshot.map(function(p){ return Object.assign({}, p); });
+  }
   s.snapshot[idx] = Object.assign({}, p);
   snapshotVersion++;
   s.snapshot_version = snapshotVersion;
@@ -28354,7 +28361,17 @@ async function saveSessionItem(itemId) {
     console.error('saveSessionItem:', error);
     toast('\u26A0 Count NOT saved: ' + error.message + '. Refresh and retry.');
     snapshotVersion--; s.snapshot_version = snapshotVersion;
+    return;
   }
+  // Debounced history: log 8s after the last per-item save
+  if (window._historyDebounceTimer) clearTimeout(window._historyDebounceTimer);
+  window._historyDebounceTimer = setTimeout(function(){
+    var baseline = window._historyDebounceBaseline;
+    var sid = activeSessionId;
+    var cur = (sessions.find(function(x){return x.id===sid;}) || {}).snapshot;
+    window._historyDebounceBaseline = null;
+    if (baseline && cur) recordSnapshotHistory(sid, baseline, cur, snapshotVersion);
+  }, 8000);
 }
 async function saveCounted(id) {
   const val = document.getElementById('count-input').value;
