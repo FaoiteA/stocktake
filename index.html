@@ -28189,6 +28189,20 @@ async function saveSessionSnapshot() {
   if (!s) return;
   var ok = await checkSnapshotVersion();
   if (!ok) return;
+  // ── SHRINK GUARD ─────────────────────────────────────────────
+  // Block saves that would delete a large chunk of the snapshot.
+  // Catches the Dec 2026 bug where items got repopulated from stock_items.
+  var oldLen = (s.snapshot || []).length;
+  var newLen = items.length;
+  if (oldLen > 20 && newLen < oldLen - 10) {
+    var pct = Math.round((oldLen - newLen) / oldLen * 100);
+    var msg = '\u26A0 SAVE BLOCKED: snapshot would drop from ' + oldLen + ' to ' + newLen + ' parts (-' + (oldLen-newLen) + ', ' + pct + '%). Hard refresh to recheck.';
+    console.error('Shrink guard blocked saveSessionSnapshot', { oldLen: oldLen, newLen: newLen, sessionId: activeSessionId });
+    alert(msg);
+    toast(msg);
+    return;
+  }
+  // ─────────────────────────────────────────────────────────────
   s.snapshot = items.map(function(p) { return Object.assign({}, p); });
   snapshotVersion++;
   s.snapshot_version = snapshotVersion;
