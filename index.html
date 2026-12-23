@@ -408,6 +408,14 @@ td{color:var(--text2);}
 .pc-bulk-keep{background:var(--surface2);color:var(--text2);}
 .pc-search-wrap{position:relative;margin-bottom:8px;}
 .pc-clear-btn{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:transparent;border:none;color:var(--text3);font-size:16px;cursor:pointer;padding:4px 8px;line-height:1;display:none;}
+#cat-list{display:none;margin-top:6px;border:1px solid var(--border-md);border-radius:10px;overflow:hidden;background:var(--bg);}
+.cat-row{display:flex;justify-content:space-between;gap:10px;align-items:center;width:100%;min-height:48px;padding:8px 12px;border:none;border-bottom:1px solid var(--border);background:transparent;color:var(--text);font-family:inherit;font-size:14px;text-align:left;cursor:pointer;}
+.cat-row:last-child{border-bottom:none;}
+.cat-row:active,.cat-row:hover{background:var(--surface2);}
+.cat-row small{display:block;font-size:12px;color:var(--text2);margin-top:2px;}
+.cat-row span:last-child{flex-shrink:0;text-align:right;font-size:12px;color:var(--text2);}
+#cat-hint{display:none;margin-top:6px;font-size:12px;line-height:1.45;color:var(--text2);}
+#cat-hint.warn{color:var(--amber);}
 @media (max-width:900px){.inline-btn{width:44px;height:44px;font-size:24px;border-radius:10px;}.part-qty{font-size:26px;min-width:32px;text-align:center;}.inline-qty{gap:10px;}.sys-chk{font-size:14px;gap:6px;margin-right:12px;}.sys-chk input{width:22px;height:22px;}.search-bar{padding:12px 12px;}.search-bar input{font-size:16px;padding:12px 14px;}.pc-clear-btn{font-size:22px;padding:8px 12px;right:4px;}#search{font-size:16px;padding:12px 14px;min-height:46px;}}
 
 
@@ -25716,7 +25724,7 @@ CREATE TRIGGER stock_items_updated_at
   <div class="sheet-handle"></div>
   <div class="sheet-title" id="form-title">Add Item</div>
   <div class="sheet-body">
-    <div class="field"><label>Part Number / SKU *</label><input id="f-sku" type="text" placeholder="e.g. DF71 V4 900F"></div>
+    <div class="field"><label>Part Number / SKU *</label><input id="f-sku" type="text" placeholder="e.g. DF71 V4 900F" autocomplete="off" autocapitalize="characters" oninput="catType()"><div id="cat-list"></div><div id="cat-hint"></div></div>
     <div class="field"><label>Description</label><input id="f-name" type="text" placeholder="e.g. Front Spats"></div>
     <div class="field-row">
       <div class="field"><label>Area</label><input id="f-area" type="text" placeholder="e.g. U/STAIRS"></div>
@@ -25986,6 +25994,14 @@ CREATE TRIGGER stock_items_updated_at
       <div style="font-size:12px;color:var(--text2);margin-bottom:10px;">Upload a stock sheet (xlsx or csv) with Part Number, Description, Cost. Updates the active stock take only.</div>
       <input type="file" id="sheet-file" accept=".xlsx,.xls,.csv" onchange="runBulkSheetUpdate(this.files[0])" style="display:none;">
       <button class="btn btn-primary" style="width:100%;background:#8aff8a;color:#000;" onclick="document.getElementById('sheet-file').click()">📋 Choose Stock Sheet</button>
+      <div style="margin:16px 0 10px;padding-top:16px;border-top:1px solid var(--border);font-size:12px;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px;font-weight:600;">Parts list (auto-fill when adding)</div>
+      <div id="cat-status" style="font-size:12px;color:var(--text2);margin-bottom:10px;"></div>
+      <input type="file" id="cat-file" accept=".csv" onchange="catImport(this.files[0])" style="display:none;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-secondary" id="cat-load-btn" style="flex:1;min-width:180px;" onclick="document.getElementById('cat-file').click()">Load Autoview parts list</button>
+        <button class="btn btn-secondary" id="cat-fill-btn" style="flex:1;min-width:180px;" onclick="catFillPreview()">Fill blank descriptions</button>
+      </div>
+      <div id="cat-fill"></div>
     </div>
     <div id="price-results" style="display:none;padding:0 16px 16px;"></div>
   </div>
@@ -26511,7 +26527,7 @@ async function startPolling() {
       // If we're viewing the active session, swap items to its updated snapshot
       if (inSession) {
         const s = sessions.find(x => x.id === activeSessionId);
-        if (s && s.snapshot) { items = s.snapshot; snapshotVersion = s.snapshot_version || 0; }
+        if (s && s.snapshot) { items = snapToItems(s.snapshot); snapshotVersion = s.snapshot_version || 0; }
       }
       didRender = true;
     }
@@ -26604,10 +26620,27 @@ async function startPolling() {
 async function refreshData() {
   const btn = document.getElementById('refresh-btn');
   btn.style.animation = 'spin 0.7s linear infinite';
-  await loadItems();
+  const inSession = window.viewMode === 'session' && activeSessionId;
+  if (inSession) {
+    // In a stock take, refresh from the stock take itself, never from current stock
+    await loadSessions();
+    const s = sessions.find(x => x.id === activeSessionId);
+    if (s && s.snapshot) { items = snapToItems(s.snapshot); snapshotVersion = s.snapshot_version || 0; }
+  } else {
+    await loadItems();
+  }
   btn.style.animation = '';
   render();
-  toast('Stock refreshed');
+  toast(inSession ? 'Stock take refreshed' : 'Stock refreshed');
+}
+
+// Stock take snapshot -> on-screen items. A count of 0 is a real count, so keep it
+// (and repair ticked parts whose 0 was dropped by older versions).
+function snapToItems(snap) {
+  return (snap || []).map(p => ({...p, change_log: p.change_log||[], min_qty: p.min_qty||0,
+    counted_qty: (p.counted_qty !== null && p.counted_qty !== undefined) ? p.counted_qty
+      : ((p.manually_counted || p.system_counted) && !p.qty ? 0 : null),
+    system_counted: p.system_counted||false, manually_counted: p.manually_counted||false, dead_stock: p.dead_stock||false, wrote_off: p.wrote_off||false, paid_claimed: p.paid_claimed||false}));
 }
 
 async function loadItems() {
@@ -26628,6 +26661,9 @@ async function loadItems() {
   }
   // Sort by name in memory for display order
   allItems.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  // Never put current stock on screen while a stock take is open: the next save
+  // would write it over the count (this is what wiped the Dec 2026 take).
+  if (window.viewMode === 'session' && activeSessionId) return;
   items = allItems;
   return;
 
@@ -27579,6 +27615,8 @@ function openPriceCheck() {
   document.getElementById('price-results').style.display = 'none';
   document.getElementById('price-upload').style.display = '';
   document.getElementById('dms-file').value = '';
+  document.getElementById('cat-fill').innerHTML = '';
+  catStatus();
 }
 function closePriceCheck() { document.getElementById('price-modal').classList.add('hidden'); }
 
@@ -28195,7 +28233,7 @@ async function toggleSystemCount(id, checked) {
   toast(checked ? 'Marked as system count' : 'System count removed');
 }
 
-async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersion) {
+async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersion, label) {
   try {
     var added = 0, removed = 0, countedUp = 0, countedDown = 0;
     var prevIds = {}, newIds = {};
@@ -28218,9 +28256,9 @@ async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersi
     if (qtyChanges) parts.push(qtyChanges + ' qty change' + (qtyChanges===1?'':'s'));
     if (countedUp) parts.push(countedUp + ' counted');
     if (countedDown) parts.push(countedDown + ' uncounted');
-    var summary = parts.length ? parts.join(', ') : 'edit (no net change)';
+    var summary = label || (parts.length ? parts.join(', ') : 'edit (no net change)');
     var countedTotal = (newSnap || []).filter(function(p){ return p.counted_qty !== null && p.counted_qty !== undefined; }).length;
-    await sb.from('snapshot_history').insert({
+    var ins = await sb.from('snapshot_history').insert({
       session_id: sessionId,
       snapshot_version: snapshotVersion,
       part_count: (newSnap || []).length,
@@ -28228,11 +28266,13 @@ async function recordSnapshotHistory(sessionId, prevSnap, newSnap, snapshotVersi
       diff_summary: summary,
       snapshot: newSnap
     });
+    if (ins.error) throw ins.error;
     var { data: rows } = await sb.from('snapshot_history').select('id').eq('session_id', sessionId).order('created_at', { ascending: false }).range(50, 999);
     if (rows && rows.length) {
       await sb.from('snapshot_history').delete().in('id', rows.map(function(r){ return r.id; }));
     }
-  } catch (e) { console.error('recordSnapshotHistory failed:', e); }
+    return true;
+  } catch (e) { console.error('recordSnapshotHistory failed:', e); return false; }
 }
 
 async function openHistory() {
@@ -28497,6 +28537,7 @@ function closeDetail() { closeSheet('detail'); }
 // ── ADD / EDIT ─────────────────────────────────────────────────────────────────
 function openAdd() {
   editId = null;
+  catReset();
   document.getElementById('form-title').textContent = 'Add Item';
   ['f-sku','f-name','f-area','f-loc','f-notes'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('f-qty').value = '0';
@@ -28512,6 +28553,7 @@ function openEdit(id) {
   const p = items.find(x => x.id === id);
   if (!p) return;
   editId = id;
+  catReset();
   document.getElementById('form-title').textContent = 'Edit Item';
   document.getElementById('f-sku').value = p.sku||'';
   document.getElementById('f-name').value = p.name||'';
@@ -28526,6 +28568,219 @@ function openEdit(id) {
   document.getElementById('f-paid').checked = !!p.paid_claimed;
   openSheet('form');
 }
+// ── PARTS LIST (background catalogue, used only for auto-fill) ────────────────
+let catPicked = null, catSeq = 0, catTimer = null, catLast = { name: '', cost: '' }, catRows = [], catFill = null;
+
+// Compare part numbers ignoring case, spaces, dots, dashes and leading zeros
+function catNorm(v) { return String(v||'').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, ''); }
+
+function catReset() {
+  clearTimeout(catTimer); catSeq++;
+  catPicked = null; catLast = { name: '', cost: '' }; catRows = [];
+  document.getElementById('cat-list').style.display = 'none';
+  catHint('');
+}
+function catHint(msg, warn) {
+  const h = document.getElementById('cat-hint');
+  h.textContent = msg; h.className = warn ? 'warn' : ''; h.style.display = msg ? 'block' : 'none';
+}
+function catType() {
+  if (editId) return;
+  clearTimeout(catTimer);
+  catTimer = setTimeout(() => catLookup(false), 250);
+}
+// Clear values we filled in, but never anything typed by hand
+function catClearFilled() {
+  const n = document.getElementById('f-name'), c = document.getElementById('f-cost');
+  if (catLast.name && n.value === catLast.name) n.value = '';
+  if (catLast.cost && c.value === catLast.cost) c.value = '0';
+  catLast = { name: '', cost: '' }; catPicked = null;
+}
+async function catLookup(auto) {
+  const list = document.getElementById('cat-list');
+  const typed = document.getElementById('f-sku').value.trim(), q = catNorm(typed);
+  const seq = ++catSeq;
+  if (catPicked && catNorm(catPicked.code) !== q) { catClearFilled(); catHint(''); }
+  if (q.length < 3) { list.style.display = 'none'; return; }
+  const { data, error } = await sb.from('parts_catalog').select('code,code_norm,description,cost,franchise').like('code_norm', q + '%').order('code_norm').limit(8);
+  if (seq !== catSeq) return;               // a newer search has started, or the form was reset
+  if (error) { console.error('parts list:', error); list.style.display = 'none'; return; }
+  catRows = data || [];
+  if (auto) {
+    // Scanned part: fill straight away only when there is one certain match
+    const full = catRows.filter(r => r.code_norm === q || (r.franchise === 'SUZ' && r.code_norm === q + '000'));
+    const same = full.filter(r => r.code.toUpperCase() === typed.toUpperCase());
+    const hit = same.length === 1 ? same[0] : (full.length === 1 ? full[0] : null);
+    if (hit) { catPick(catRows.indexOf(hit)); return; }
+  }
+  if (!catRows.length) { list.style.display = 'none'; catHint(q.length >= 5 ? 'Not in the parts list. Type the details in.' : ''); return; }
+  catHint('');
+  list.innerHTML = catRows.map((r, i) => `<button type="button" class="cat-row" onclick="catPick(${i})"><span>${esc(r.code)}<small>${esc(r.description || 'No description')}</small></span><span>${r.cost === null ? 'No cost' : '€' + Number(r.cost).toFixed(2)}<br>${esc(r.franchise)}</span></button>`).join('');
+  list.style.display = 'block';
+}
+function catPick(i) {
+  const r = catRows[i]; if (!r) return;
+  clearTimeout(catTimer); catSeq++;
+  const sku = document.getElementById('f-sku'), n = document.getElementById('f-name'), c = document.getElementById('f-cost');
+  catClearFilled();
+  // Same number typed with its leading zeros: keep it as typed, the list has lost them
+  if (catNorm(sku.value) !== r.code_norm) sku.value = r.code;
+  if (!n.value.trim() && r.description) { n.value = r.description; catLast.name = r.description; }
+  if (!(parseFloat(c.value) > 0) && r.cost !== null) { c.value = Number(r.cost).toFixed(2); catLast.cost = c.value; }
+  catPicked = r;
+  document.getElementById('cat-list').style.display = 'none';
+  const have = items.find(p => catNorm(p.sku) === r.code_norm);
+  if (have) catHint('You already have this part as ' + have.sku + (have.location ? ' in ' + have.location : '') + '.', true);
+  else if (/^NOW[\s\d]/i.test(r.description || '')) catHint('This number has been replaced: ' + r.description, true);
+  else if (r.cost === null) catHint(r.franchise + ' part. No cost in the list, so type it in.', true);
+  else catHint('Filled from the parts list (' + r.franchise + '). Check the cost.');
+}
+
+async function catStatus() {
+  const el = document.getElementById('cat-status');
+  document.getElementById('cat-fill-btn').disabled = !(window.viewMode === 'session' && activeSessionId);
+  el.textContent = 'Checking parts list…';
+  const { count, error } = await sb.from('parts_catalog').select('code', { count: 'exact', head: true });
+  if (error) { el.textContent = 'Parts list is not set up yet.'; return; }
+  if (!count) { el.textContent = 'No parts list loaded yet.'; return; }
+  const { data } = await sb.from('parts_catalog').select('loaded_at').order('loaded_at', { ascending: false }).limit(1);
+  const d = data && data[0] ? new Date(data[0].loaded_at).toLocaleDateString('en-IE', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  el.textContent = count.toLocaleString('en-IE') + ' parts, loaded ' + d + '. Never shown in stock or stock takes.' +
+    (window.viewMode === 'session' ? '' : ' Open a stock take to fill blank descriptions.');
+}
+
+function catParse(buf) {
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder('windows-1252').decode(buf); }
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const head = parseCsvLine(lines[0] || '').map(h => h.toLowerCase().trim());
+  const col = names => head.findIndex(h => names.includes(h));
+  const cCode = col(['code', 'part number', 'part no', 'sku']), cDesc = col(['description', 'part description']), cCost = col(['cost']), cFr = col(['frn', 'franchise']);
+  if (cCode < 0 || cDesc < 0 || cCost < 0 || cFr < 0) return { error: 'This file needs Code, Description, Cost and Frn columns. Use the Autoview export as it comes.' };
+  const out = new Map(); let wrecked = 0, bad = 0;
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const r = parseCsvLine(lines[i]), code = (r[cCode] || '').trim();
+    if (!code) continue;                                        // Total row
+    if (/^\d(\.\d+)?E\+\d+$/i.test(code) || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(code) || /^\d{1,2}-[A-Z][a-z]{2}$/.test(code)) { wrecked++; continue; }
+    // A stray quote in the description (15" wheels) shifts the columns left. Line them up again.
+    let shift = 0;
+    while (shift <= 3 && !(shift ? /^(CIT|SI|SUZ|SUB|MAZ|M|S)$/ : /^[A-Z]{1,4}$/).test((r[cFr - shift] || '').trim())) shift++;
+    if (shift > 3) { bad++; continue; }
+    const norm = catNorm(code); if (!norm) { bad++; continue; }
+    let desc = (r[cDesc] || '').trim(); if (shift) desc = desc.split(/",/)[0].replace(/"+$/, '').trim();
+    const cost = parseFloat(r[cCost - shift]), fr = r[cFr - shift].trim();
+    const row = { code, code_norm: norm, description: desc, cost: cost > 0 ? Math.round(cost * 100) / 100 : null,
+      franchise: fr === 'CIT' ? 'CIT' : (fr === 'SI' || fr === 'SUZ') ? 'SUZ' : 'M' };
+    const prev = out.get(code);
+    if (!prev || (prev.cost === null && row.cost !== null)) out.set(code, row);
+  }
+  return { rows: [...out.values()], wrecked, bad };
+}
+
+async function catImport(file) {
+  document.getElementById('cat-file').value = '';
+  if (!file) return;
+  const el = document.getElementById('cat-status'), btn = document.getElementById('cat-load-btn');
+  const res = catParse(await file.arrayBuffer());
+  if (res.error) { alert(res.error); return; }
+  if (!res.rows.length) { alert('No parts found in that file.'); return; }
+  const { count, error: cErr } = await sb.from('parts_catalog').select('code', { count: 'exact', head: true });
+  if (cErr) { alert('Parts list is not set up in Supabase yet: ' + cErr.message); return; }
+  const n = v => v.toLocaleString('en-IE');
+  if (!confirm('Load ' + n(res.rows.length) + ' parts?\n\n' + (count ? 'This replaces the ' + n(count) + ' parts loaded now.\n' : '') +
+    n(res.rows.filter(r => r.cost === null).length) + ' have no cost.\n' + n(res.wrecked) + ' skipped because Excel changed the part number.\n' +
+    (res.bad ? n(res.bad) + ' skipped because the row could not be read.\n' : '') + '\nYour stock and stock takes are not touched.')) return;
+  btn.disabled = true;
+  try {
+    const stamp = new Date().toISOString();
+    for (let i = 0; i < res.rows.length; i += 1000) {
+      const { error } = await sb.from('parts_catalog').upsert(res.rows.slice(i, i + 1000).map(r => ({ ...r, loaded_at: stamp })), { onConflict: 'code' });
+      if (error) throw error;
+      el.textContent = 'Loading… ' + n(Math.min(i + 1000, res.rows.length)) + ' of ' + n(res.rows.length);
+    }
+    // Only once everything is in: drop parts that are no longer in the file
+    const { error: dErr } = await sb.from('parts_catalog').delete().lt('loaded_at', stamp);
+    if (dErr) throw dErr;
+    toast('✓ ' + n(res.rows.length) + ' parts loaded');
+  } catch (e) {
+    console.error('parts list load:', e);
+    alert('Loading stopped: ' + e.message + '\n\nNothing in your stock changed. Load the file again.');
+  }
+  btn.disabled = false;
+  catStatus();
+}
+
+// Fill blank descriptions in the open stock take. Only ever writes the name.
+function catBlank(p) { const n = (p.name || '').trim(); return !n || n.toUpperCase() === String(p.sku || '').trim().toUpperCase(); }
+
+async function catFillPreview() {
+  if (!(window.viewMode === 'session' && activeSessionId)) { toast('Open a stock take first'); return; }
+  const box = document.getElementById('cat-fill'), btn = document.getElementById('cat-fill-btn'), sid = activeSessionId;
+  btn.disabled = true;
+  box.innerHTML = '<p style="font-size:13px;color:var(--text2);margin-top:12px;">Checking…</p>';
+  try {
+    const { data: ses, error } = await sb.from('stock_sessions').select('snapshot').eq('id', sid).single();
+    if (error) throw error;
+    const blanks = (ses.snapshot || []).filter(catBlank);
+    const norms = [...new Set(blanks.map(p => catNorm(p.sku)).filter(Boolean))], byNorm = {};
+    for (let i = 0; i < norms.length; i += 100) {
+      const { data, error: e2 } = await sb.from('parts_catalog').select('code,code_norm,description').in('code_norm', norms.slice(i, i + 100));
+      if (e2) throw e2;
+      data.forEach(r => (byNorm[r.code_norm] = byNorm[r.code_norm] || []).push(r));
+    }
+    const exact = [], near = [];
+    blanks.forEach(p => {
+      const c = (byNorm[catNorm(p.sku)] || []).filter(r => r.description && !/^NOW[\s\d]/i.test(r.description));
+      const e = c.find(r => r.code.toUpperCase() === String(p.sku).trim().toUpperCase());
+      if (e) exact.push({ id: p.id, sku: p.sku, code: e.code, name: e.description });
+      else if (c.length && new Set(c.map(r => r.description.toUpperCase())).size === 1) near.push({ id: p.id, sku: p.sku, code: c[0].code, name: c[0].description });
+    });
+    catFill = { sid, exact, near };
+    if (!exact.length && !near.length) { box.innerHTML = '<p style="font-size:13px;color:var(--text2);margin-top:12px;">' + blanks.length + ' blank descriptions, none of them in the parts list.</p>'; }
+    else box.innerHTML = `<div style="margin-top:12px;padding:12px;border:1px solid var(--border-md);border-radius:10px;font-size:13px;color:var(--text2);line-height:1.5;">
+      <div><b style="color:var(--text);">${blanks.length}</b> blank descriptions</div>
+      <div><b style="color:var(--text);">${exact.length}</b> match the exact part number</div>
+      <div><b style="color:var(--text);">${near.length}</b> match apart from zeros, dots, dashes or spaces${near.length ? '. Untick any that look wrong:' : ''}</div>
+      <div style="max-height:240px;overflow-y:auto;margin-top:8px;">${near.map((r, i) => `<label style="display:flex;gap:10px;align-items:center;min-height:40px;border-top:1px solid var(--border);cursor:pointer;"><input type="checkbox" checked data-near="${i}" style="width:20px;height:20px;flex-shrink:0;"><span><span style="color:var(--text);">${esc(r.sku)}</span> (list: ${esc(r.code)})<br>${esc(r.name)}</span></label>`).join('')}</div>
+      <button class="btn btn-primary" id="cat-apply-btn" style="width:100%;margin-top:12px;" onclick="catFillApply()">Fill these descriptions</button></div>`;
+  } catch (e) { console.error('fill preview:', e); box.innerHTML = '<p style="font-size:13px;color:var(--red);margin-top:12px;">Could not check: ' + esc(e.message) + '</p>'; }
+  btn.disabled = false;
+}
+
+async function catFillApply() {
+  const f = catFill; if (!f) return;
+  if (!(window.viewMode === 'session' && activeSessionId === f.sid)) { toast('Open that stock take first'); return; }
+  const ticked = [...document.querySelectorAll('#cat-fill [data-near]')].filter(c => c.checked).map(c => f.near[+c.dataset.near]);
+  const todo = new Map(f.exact.concat(ticked).map(r => [r.id, r.name]));
+  if (!todo.size) { toast('Nothing ticked'); return; }
+  if (!confirm('Fill ' + todo.size + ' blank descriptions in this stock take?\n\nQty, cost, counts and locations are not changed. Take a 💾 backup first if you have not.')) return;
+  const btn = document.getElementById('cat-apply-btn'); btn.disabled = true;
+  showSync();
+  try {
+    // Work from what is saved right now, not from what is on screen
+    const { data: cur, error } = await sb.from('stock_sessions').select('snapshot,snapshot_version').eq('id', f.sid).single();
+    if (error) throw error;
+    const before = cur.snapshot, ver = cur.snapshot_version || 0; let n = 0;
+    const after = before.map(p => (todo.has(p.id) && catBlank(p)) ? (n++, { ...p, name: todo.get(p.id) }) : p);
+    if (!await recordSnapshotHistory(f.sid, before, before, ver, 'Before filling descriptions')) throw new Error('could not save an undo point, so nothing was changed');
+    let q = sb.from('stock_sessions').update({ snapshot: after, snapshot_version: ver + 1 }).eq('id', f.sid);
+    q = cur.snapshot_version === null ? q.is('snapshot_version', null) : q.eq('snapshot_version', ver);
+    const { data: done, error: wErr } = await q.select('id');
+    if (wErr) throw wErr;
+    if (!done || !done.length) throw new Error('the stock take was changed at the same moment. Try again');
+    snapshotVersion = ver + 1;
+    const s = sessions.find(x => x.id === f.sid);
+    if (s) { s.snapshot = after; s.snapshot_version = ver + 1; }
+    items = snapToItems(after);
+    await recordSnapshotHistory(f.sid, before, after, ver + 1, n + ' descriptions filled');
+    catFill = null;
+    document.getElementById('cat-fill').innerHTML = '<p style="font-size:13px;color:var(--green);margin-top:12px;">✓ ' + n + ' descriptions filled. To undo, open 🕒 and restore "Before filling descriptions".</p>';
+    render();
+  } catch (e) { console.error('fill descriptions:', e); btn.disabled = false; alert('Not filled: ' + e.message); }
+  hideSync();
+}
+
 function closeForm() { closeSheet('form'); }
 async function saveItem() {
   const sku = document.getElementById('f-sku').value.trim();
@@ -28542,6 +28797,8 @@ async function saveItem() {
     wrote_off: document.getElementById('f-wrote').checked,
     paid_claimed: document.getElementById('f-paid').checked
   };
+  // Franchise comes from the parts list when the part was picked from it
+  if (!editId && catPicked && catNorm(catPicked.code) === catNorm(sku)) data.franchise = catPicked.franchise;
   // Check for duplicate SKU in memory and database
   if (!editId) {
     var dupLocal = items.find(function(p) { return (p.sku||'').trim().toLowerCase() === sku.toLowerCase(); });
@@ -28845,6 +29102,7 @@ async function scanSaveCount(id) {
 function closeScanResult() { closeSheet('scan'); }
 function openAddWithSku(sku) {
   editId = null;
+  catReset();
   document.getElementById('form-title').textContent = 'Add Item';
   ['f-name','f-area','f-loc','f-notes'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('f-sku').value = sku;
@@ -28855,6 +29113,7 @@ function openAddWithSku(sku) {
   document.getElementById('f-paid').checked = false;
   openSheet('form');
   setTimeout(() => document.getElementById('f-name').focus(), 350);
+  catLookup(true);
 }
 
 // ── IMPORT ────────────────────────────────────────────────────────────────────
@@ -29675,6 +29934,7 @@ async function pushToLive(id, name) {
         `Inserting… ${Math.min(i + 100, rows.length)}/${rows.length}`;
     }
 
+    window.viewMode = 'live';
     await loadItems();
     activeSessionId = null;
     await sb.from('app_settings').upsert({ key: 'active_session_id', value: '' });
@@ -29710,7 +29970,7 @@ async function setActiveSession(id, name) {
     await sb.from('app_settings').upsert({ key: 'active_session_id', value: id });
     const s = sessions.find(x => x.id === id);
     if (s && s.snapshot && s.snapshot.length) {
-      items = s.snapshot.map(p => ({...p, change_log: p.change_log||[], min_qty: p.min_qty||0, counted_qty: p.counted_qty||null, system_counted: p.system_counted||false, manually_counted: p.manually_counted||false, dead_stock: p.dead_stock||false, wrote_off: p.wrote_off||false, paid_claimed: p.paid_claimed||false}));
+      items = snapToItems(s.snapshot);
     }
     window.viewMode = 'session';
     updateTopbarTitle();
@@ -29753,7 +30013,7 @@ function updateActiveSessionBar() {
     const s = sessions.find(x => x.id === activeSessionId);
     if (s) {
       if (window.viewMode === 'session') {
-        items = s.snapshot.map(p => ({...p, change_log: p.change_log||[], min_qty: p.min_qty||0, counted_qty: p.counted_qty||null, system_counted: p.system_counted||false, manually_counted: p.manually_counted||false, dead_stock: p.dead_stock||false, wrote_off: p.wrote_off||false, paid_claimed: p.paid_claimed||false}));
+        items = snapToItems(s.snapshot);
       }
     } else {
       activeSessionId = null;
@@ -29772,7 +30032,7 @@ async function toggleViewMode() {
     await loadItems();
   } else {
     window.viewMode = 'session';
-    items = s.snapshot.map(p => ({...p, change_log: p.change_log||[], min_qty: p.min_qty||0, counted_qty: p.counted_qty||null, system_counted: p.system_counted||false, manually_counted: p.manually_counted||false, dead_stock: p.dead_stock||false, wrote_off: p.wrote_off||false, paid_claimed: p.paid_claimed||false}));
+    items = snapToItems(s.snapshot);
   }
   updateTopbarTitle();
   render();
